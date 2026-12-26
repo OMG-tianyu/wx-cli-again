@@ -180,6 +180,24 @@ fn load_contact_labels_and_meta(
     (label_names, per_contact)
 }
 
+/// Load `contact.local_type` for distinguishing real friends (`1`, `5`) from non-friend group members (`3`, `6`).
+fn load_contact_local_types(conn: &Connection) -> HashMap<String, i64> {
+    let mut map = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT username, local_type FROM contact") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1).unwrap_or(0),
+            ))
+        }) {
+            for (uname, lt) in rows.flatten() {
+                map.insert(uname, lt);
+            }
+        }
+    }
+    map
+}
+
 /// `wx labels`: list WeChat contact labels with member counts and sample members.
 pub async fn q_labels(db: &DbCache, names: &Names) -> Result<Value> {
     let Some(contact_p) = db.get("contact/contact.db").await? else {
@@ -261,16 +279,20 @@ pub async fn q_contacts_filtered(
     limit: usize,
 ) -> Result<Value> {
     let contact_p = db.get("contact/contact.db").await.ok().flatten();
-    let (label_names, per_contact) = if let Some(p) = contact_p {
+    let (label_names, per_contact, local_types) = if let Some(p) = contact_p {
         tokio::task::spawn_blocking(move || {
             Connection::open(&p)
-                .map(|c| load_contact_labels_and_meta(&c))
+                .map(|c| {
+                    let (ln, pc) = load_contact_labels_and_meta(&c);
+                    let lt = load_contact_local_types(&c);
+                    (ln, pc, lt)
+                })
                 .unwrap_or_default()
         })
         .await
         .unwrap_or_default()
     } else {
-        (HashMap::new(), HashMap::new())
+        (HashMap::new(), HashMap::new(), HashMap::new())
     };
 
     let label_filter = label.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
@@ -306,6 +328,11 @@ pub async fn q_contacts_filtered(
                 "username": u,
                 "display": d,
             });
+            if let Some(&lt) = local_types.get(u) {
+                let is_friend = lt == 1 || lt == 5 || u == "filehelper" || u == "weixin";
+                row["local_type"] = json!(lt);
+                row["is_friend"] = json!(is_friend);
+            }
             if !lnames.is_empty() {
                 row["labels"] = json!(lnames);
             }
