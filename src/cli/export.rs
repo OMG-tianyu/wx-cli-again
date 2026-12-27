@@ -487,6 +487,7 @@ fn extract_chat_media_manifest(
         };
         let target = assets_dir.join(format!("{}_{}.{}", lid, ts, ext_guess));
         if let Ok(ex_resp) = transport::send(Request::Extract {
+            image_version: None,
             attachment_id: att_id.to_string(),
             output: target.display().to_string(),
             overwrite: true,

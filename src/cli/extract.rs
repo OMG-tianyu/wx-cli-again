@@ -14,8 +14,10 @@ pub fn cmd_extract(
     output: String,
     overwrite: bool,
     json: bool,
+    image_version: Option<String>,
 ) -> Result<()> {
     let req = Request::Extract {
+        image_version,
         attachment_id,
         output,
         overwrite,

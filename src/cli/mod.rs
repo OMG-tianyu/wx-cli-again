@@ -494,6 +494,9 @@ enum Commands {
     },
     /// 把单个 attachment_id 对应的资源（图片/视频/文件/语音）提取写到指定文件路径
     Extract {
+        /// Select a local image version for this attachment (default: automatic).
+        #[arg(long, value_parser = ["full", "hd", "thumb"])]
+        image_version: Option<String>,
         attachment_id: String,
         #[arg(short = 'o', long)]
         output: String,
@@ -1515,11 +1518,12 @@ fn dispatch(cli: Cli) -> Result<()> {
             json,
         } => attachments::cmd_attachments(chat, kinds, limit, offset, since, until, mk_opts(json)),
         Commands::Extract {
+            image_version,
             attachment_id,
             output,
             overwrite,
             json,
-        } => extract::cmd_extract(attachment_id, output, overwrite, json),
+        } => extract::cmd_extract(attachment_id, output, overwrite, json, image_version),
         Commands::Emoji { action } => match action {
             EmojiAction::List {
                 category,

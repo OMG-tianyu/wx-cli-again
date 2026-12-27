@@ -1579,6 +1579,7 @@ fn dispatch_tool(
                 }
             };
             let data = map_daemon(transport::send(Request::Extract {
+                image_version: None,
                 attachment_id,
                 output: out_path.clone(),
                 overwrite,

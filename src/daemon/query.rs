@@ -6027,6 +6027,7 @@ pub async fn q_extract(
     attachment_id: &str,
     output: &str,
     overwrite: bool,
+    image_version: Option<String>,
 ) -> Result<Value> {
     use crate::attachment::{
         attachment_id::AttachmentId,
@@ -6136,7 +6137,7 @@ pub async fn q_extract(
     let output_path2 = output_path.clone();
 
     let report: Value = tokio::task::spawn_blocking(move || -> Result<Value> {
-        let resolved = resolver::resolve_with_hardlink_blocking(
+        let mut resolved = resolver::resolve_with_hardlink_blocking(
             &id_for_task,
             &resource_path2,
             hardlink_path2.as_deref(),
@@ -6170,6 +6171,10 @@ pub async fn q_extract(
             }));
         }
 
+        if let Some(version) = image_version {
+            resolved.dat_path = resolver::image_version_path(&resolved.dat_path, &resolved.md5, &version)?;
+            resolved.size = std::fs::metadata(&resolved.dat_path)?.len();
+        }
         let dat_bytes = std::fs::read(&resolved.dat_path)
             .with_context(|| format!("读取 .dat 失败：{}", resolved.dat_path.display()))?;
 
@@ -6225,6 +6230,7 @@ pub async fn q_extract(
             "md5": resolved.md5,
             "dat_path": resolved.dat_path.display().to_string(),
             "dat_size": resolved.size,
+            "image_versions_supported": true,
             "output": output_path2.display().to_string(),
             "output_size": decoded.data.len(),
             "format": decoded.format,

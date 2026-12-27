@@ -479,6 +479,23 @@ pub fn find_dat_file(
     None
 }
 
+pub fn image_version_path(current: &Path, md5: &str, version: &str) -> Result<PathBuf> {
+    if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow!("图片标识无效"));
+    }
+    let suffix = match version {
+        "full" => ".dat",
+        "hd" => "_h.dat",
+        "thumb" => "_t.dat",
+        _ => return Err(anyhow!("未知图片版本")),
+    };
+    let candidate = current.with_file_name(format!("{md5}{suffix}"));
+    if !std::fs::symlink_metadata(&candidate)?.is_file() {
+        return Err(anyhow!("图片版本不可用"));
+    }
+    Ok(candidate)
+}
+
 fn pick_best_in_img_dir(img_dir: &Path, file_md5: &str) -> Option<PathBuf> {
     if !img_dir.is_dir() {
         return None;
@@ -755,6 +772,22 @@ mod tests {
         assert!(v.contains(&"2025-07".to_string()));
         assert!(v.contains(&"2025-08".to_string()));
         assert!(v.contains(&"2025-09".to_string()));
+    }
+
+    #[test]
+    fn select_only_requested_image_version() {
+        let dir = tempdir_for_test();
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let current = dir.join(format!("{md5}.dat"));
+        assert!(image_version_path(&current, md5, "hd").is_err());
+        for (version, suffix) in [("full", ".dat"), ("hd", "_h.dat"), ("thumb", "_t.dat")] {
+            let file = dir.join(format!("{md5}{suffix}"));
+            std::fs::write(&file, version).unwrap();
+            assert_eq!(image_version_path(&current, md5, version).unwrap(), file);
+        }
+        assert!(image_version_path(&current, md5, "../other").is_err());
+        assert!(image_version_path(&current, "../other", "full").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
