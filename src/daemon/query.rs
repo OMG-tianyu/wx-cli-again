@@ -6020,10 +6020,112 @@ pub async fn q_attachments(
     }))
 }
 
+/// 当 `message_resource.db` 缺行或未及时建索引时，直接回查 `Msg_<chat_md5>` 对应消息行的
+/// `packed_info_data` 与 `message_content` XML，提取候选 32 位图片 MD5。
+async fn lookup_image_md5_candidates_from_msg_shards(
+    db: &DbCache,
+    names: &Names,
+    id: &crate::attachment::attachment_id::AttachmentId,
+) -> Vec<String> {
+    use crate::attachment::resolver;
+
+    let mut shards = find_msg_shards(
+        db,
+        names,
+        &id.chat,
+        Some(id.create_time.saturating_sub(60)),
+        Some(id.create_time.saturating_add(60)),
+    )
+    .await
+    .map(|(s, _)| s)
+    .unwrap_or_default();
+
+    if shards.is_empty() {
+        shards = find_msg_shards(db, names, &id.chat, None, None)
+            .await
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+    }
+
+    let mut candidates = Vec::new();
+    for shard in shards {
+        let Ok(Some((conn, _))) = db.open_query_conn(&shard.rel_key).await else {
+            continue;
+        };
+        let tname = shard.table.clone();
+        let local_id = id.local_id;
+        let create_time = id.create_time;
+        let found: Vec<String> = tokio::task::spawn_blocking(move || {
+            let mut has_packed = false;
+            let mut has_packed_ct = false;
+            if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info([{tname}])")) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+                    for col in rows.flatten() {
+                        if col.eq_ignore_ascii_case("packed_info_data") {
+                            has_packed = true;
+                        } else if col.eq_ignore_ascii_case("WCDB_CT_packed_info_data") {
+                            has_packed_ct = true;
+                        }
+                    }
+                }
+            }
+
+            let packed_expr = if has_packed { "packed_info_data" } else { "NULL" };
+            let packed_ct_expr = if has_packed_ct { "WCDB_CT_packed_info_data" } else { "0" };
+            let sql = format!(
+                "SELECT message_content, WCDB_CT_message_content, {packed_expr}, {packed_ct_expr}
+                 FROM [{tname}]
+                 WHERE local_id = ?1
+                   AND create_time = ?2
+                   AND (local_type & 4294967295) = 3
+                 LIMIT 1"
+            );
+            let row = conn
+                .query_row(&sql, rusqlite::params![local_id, create_time], |r| {
+                    let content_bytes = get_content_bytes(r, 0);
+                    let content_ct = r.get::<_, i64>(1).unwrap_or(0);
+                    let packed_bytes = get_content_bytes(r, 2);
+                    let packed_ct = r.get::<_, i64>(3).unwrap_or(0);
+                    Ok((content_bytes, content_ct, packed_bytes, packed_ct))
+                })
+                .ok();
+            let Some((content_bytes, content_ct, packed_bytes, packed_ct)) = row else {
+                return Vec::new();
+            };
+
+            let content = decompress_message(&content_bytes, content_ct);
+            let packed_raw = if !packed_bytes.is_empty()
+                && (packed_ct == 4 || packed_bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]))
+            {
+                decompress_zstd_bounded(&packed_bytes).unwrap_or(packed_bytes)
+            } else {
+                packed_bytes
+            };
+
+            resolver::extract_image_md5_candidates(
+                if packed_raw.is_empty() { None } else { Some(packed_raw.as_slice()) },
+                if content.is_empty() { None } else { Some(content.as_str()) },
+            )
+        })
+        .await
+        .unwrap_or_default();
+
+        for md5 in found {
+            if !candidates.contains(&md5) {
+                candidates.push(md5);
+            }
+        }
+        if !candidates.is_empty() {
+            break;
+        }
+    }
+    candidates
+}
+
 /// 解码 attachment_id → 查 message_resource.db → 找本地 .dat → 解密 → 写盘。
 pub async fn q_extract(
     db: &DbCache,
-    _names: &Names,
+    names: &Names,
     attachment_id: &str,
     output: &str,
     overwrite: bool,
@@ -6116,10 +6218,15 @@ pub async fn q_extract(
     }
 
     // 1) 拿 message_resource.db + 可选 hardlink.db
-    let resource_path = db
-        .get("message/message_resource.db")
-        .await?
-        .context("无法解密 message_resource.db（请确认 all_keys.json 包含该 DB 的密钥）")?;
+    let resource_path = if id.kind == crate::attachment::AttachmentKind::Image {
+        db.get("message/message_resource.db").await.ok().flatten()
+    } else {
+        Some(
+            db.get("message/message_resource.db")
+                .await?
+                .context("无法解密 message_resource.db（请确认 all_keys.json 包含该 DB 的密钥）")?,
+        )
+    };
     let hardlink_path = db.get("hardlink/hardlink.db").await.ok().flatten();
 
     // 2) 推 wxchat_base = db_dir.parent()
@@ -6129,22 +6236,68 @@ pub async fn q_extract(
         .ok_or_else(|| anyhow::anyhow!("db_dir 没有 parent，无法推断 xwechat_files 根目录"))?
         .to_path_buf();
 
-    // 3) blocking pool 跑 resolver + 读盘 + 解码/复制
+    // 3) 先走 message_resource.db 快路径；若为图片且资源库缺行/未命中，则回查 Msg_<chat_md5> 兜底提取 MD5
+    let primary_res: Result<resolver::ResolvedAttachment> = if let Some(res_path) = resource_path.clone() {
+        let id_c = id.clone();
+        let hl_c = hardlink_path.clone();
+        let base_c = wxchat_base.clone();
+        tokio::task::spawn_blocking(move || {
+            resolver::resolve_with_hardlink_blocking(
+                &id_c,
+                &res_path,
+                hl_c.as_deref(),
+                &base_c,
+                None,
+            )
+        })
+        .await?
+    } else {
+        Err(anyhow::anyhow!(
+            "无法解密 message_resource.db（请确认 all_keys.json 包含该 DB 的密钥）"
+        ))
+    };
+
+    let mut resolved = match primary_res {
+        Ok(r) => r,
+        Err(primary_err) if id.kind == crate::attachment::AttachmentKind::Image => {
+            let fallback_md5s = lookup_image_md5_candidates_from_msg_shards(db, names, &id).await;
+            if fallback_md5s.is_empty() {
+                return Err(primary_err);
+            }
+            let id_c = id.clone();
+            let hl_c = hardlink_path.clone();
+            let base_c = wxchat_base.clone();
+            let fallback_res = tokio::task::spawn_blocking(move || {
+                resolver::resolve_with_fallback_blocking(
+                    &id_c,
+                    None,
+                    hl_c.as_deref(),
+                    &base_c,
+                    None,
+                    &fallback_md5s,
+                )
+            })
+            .await?;
+            match fallback_res {
+                Ok(hit) => {
+                    eprintln!(
+                        "[extract] message_resource.db 未命中 (chat={} local_id={})，已通过消息库兜底定位 md5={}",
+                        id.chat, id.local_id, hit.md5
+                    );
+                    hit
+                }
+                Err(fallback_err) => return Err(fallback_err),
+            }
+        }
+        Err(err) => return Err(err),
+    };
+
+    // 4) blocking pool 读盘 + 解码/复制
     let id_for_task = id.clone();
-    let resource_path2 = resource_path.clone();
-    let hardlink_path2 = hardlink_path.clone();
     let wxchat_base2 = wxchat_base.clone();
     let output_path2 = output_path.clone();
 
     let report: Value = tokio::task::spawn_blocking(move || -> Result<Value> {
-        let mut resolved = resolver::resolve_with_hardlink_blocking(
-            &id_for_task,
-            &resource_path2,
-            hardlink_path2.as_deref(),
-            &wxchat_base2,
-            None,
-        )?;
-
         if id_for_task.kind != crate::attachment::AttachmentKind::Image {
             std::fs::copy(&resolved.dat_path, &output_path2).with_context(|| {
                 format!(

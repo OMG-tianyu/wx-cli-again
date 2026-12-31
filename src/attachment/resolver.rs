@@ -249,6 +249,62 @@ pub fn lookup_hardlink_path(
         super::AttachmentKind::Voice => return None,
     };
 
+    if matches!(kind, super::AttachmentKind::Image) {
+        let lower = md5.to_ascii_lowercase();
+        let full_name = format!("{lower}.dat");
+        let hd_name = format!("{lower}_h.dat");
+        let thumb_name = format!("{lower}_t.dat");
+        let sql = format!(
+            "SELECT COALESCE(d1.username, ''), COALESCE(d2.username, ''), h.file_name
+             FROM {table} h
+             LEFT JOIN dir2id d1 ON d1.rowid = h.dir1
+             LEFT JOIN dir2id d2 ON d2.rowid = h.dir2
+             WHERE LOWER(h.file_name) IN (?1, ?2, ?3) OR LOWER(h.md5) = ?4
+             ORDER BY CASE LOWER(h.file_name)
+                 WHEN ?1 THEN 0
+                 WHEN ?2 THEN 1
+                 WHEN ?3 THEN 2
+                 ELSE 3
+             END, h.rowid DESC"
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![&full_name, &hd_name, &thumb_name, &lower],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0).unwrap_or_default(),
+                        r.get::<_, String>(1).unwrap_or_default(),
+                        r.get::<_, String>(2).unwrap_or_default(),
+                    ))
+                },
+            )
+            .ok()?;
+        let base = wxchat_base.join(subroot.replace('/', std::path::MAIN_SEPARATOR_STR));
+        for row in rows.flatten() {
+            let (dir1, dir2, fname) = row;
+            if fname.is_empty() {
+                continue;
+            }
+            if !dir1.is_empty() && !dir2.is_empty() {
+                let p1 = base.join(&dir1).join(&dir2).join("Img").join(&fname);
+                if p1.is_file() {
+                    return Some(p1);
+                }
+                let p2 = base.join(&dir1).join(&dir2).join(&fname);
+                if p2.is_file() {
+                    return Some(p2);
+                }
+            } else {
+                let p = base.join(&dir1).join(&fname);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        return None;
+    }
+
     let sql = format!(
         "SELECT d1.username, COALESCE(d2.username, ''), h.file_name
          FROM {table} h
@@ -422,6 +478,151 @@ pub fn extract_md5_from_packed_info(blob: &[u8]) -> Option<String> {
     None
 }
 
+/// 从 `Msg_<chat_md5>` 图片消息行的 `packed_info_data` 与 `message_content` XML 中提取候选 32 位图片 MD5（按优先级去重）。
+/// 当微信未把某条图片同步写入 `message_resource.db` 时，作为 `wx extract` 的兜底定位来源。
+pub fn extract_image_md5_candidates(
+    packed_info: Option<&[u8]>,
+    message_content: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(blob) = packed_info {
+        extract_md5s_from_packed_blob(blob, &mut out);
+    }
+    if let Some(content) = message_content {
+        extract_md5s_from_image_xml(content, &mut out);
+    }
+    out
+}
+
+fn push_md5_candidate(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let lower = trimmed.to_ascii_lowercase();
+        if !out.contains(&lower) {
+            out.push(lower);
+        }
+    }
+}
+
+fn extract_md5s_from_packed_blob(blob: &[u8], out: &mut Vec<String>) {
+    if blob.len() < 32 {
+        return;
+    }
+    // 1) 最优先：直接匹配落盘文件名形态 <32hex>[_h|_t].dat
+    for suffix in [b".dat".as_slice(), b"_h.dat".as_slice(), b"_t.dat".as_slice()] {
+        let mut offset = 0usize;
+        while let Some(rel) = find_subslice(&blob[offset..], suffix) {
+            let pos = offset + rel;
+            if pos >= 32 {
+                let start = pos - 32;
+                let left_ok = start == 0 || !blob[start - 1].is_ascii_hexdigit();
+                if left_ok {
+                    if let Ok(s) = std::str::from_utf8(&blob[start..pos]) {
+                        push_md5_candidate(out, s);
+                    }
+                }
+            }
+            offset = pos + suffix.len();
+        }
+    }
+    // 2) 其次：沿用 MessageResourceInfo 同款 marker + 通用 32 hex 扫描
+    if let Some(md5) = extract_md5_from_packed_info(blob) {
+        push_md5_candidate(out, &md5);
+    }
+    // 3) 兜底：收集 blob 中全部独立边界的 32 字节 hex（排除超过 32 字节的长串片段）
+    let mut i = 0usize;
+    while i < blob.len() {
+        if !blob[i].is_ascii_hexdigit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < blob.len() && blob[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+        if i - start == 32 {
+            if let Ok(s) = std::str::from_utf8(&blob[start..i]) {
+                push_md5_candidate(out, s);
+            }
+        }
+    }
+}
+
+fn extract_md5s_from_image_xml(content: &str, out: &mut Vec<String>) {
+    let body = if let Some(idx) = content.find(":\n") {
+        &content[idx + 2..]
+    } else {
+        content
+    };
+    let xml = match body.find('<') {
+        Some(idx) => body[idx..].trim(),
+        None => return,
+    };
+    const ATTRS: [&str; 4] = ["md5", "hdmd5", "originmd5", "cdnthumbmd5"];
+    if let Ok(doc) = roxmltree::Document::parse(xml) {
+        let img_nodes: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("img"))
+            .collect();
+        for attr_name in ATTRS {
+            for node in &img_nodes {
+                for attr in node.attributes() {
+                    if attr.name().eq_ignore_ascii_case(attr_name) {
+                        push_md5_candidate(out, attr.value());
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // XML 残缺时做带词边界检查的 <img ...> 属性回退，避免 cdnthumbmd5 被误识别为 md5，也避免命中 aeskey
+    let lower = xml.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    let mut img_spans = Vec::new();
+    while let Some(rel) = lower[search_from..].find("<img") {
+        let start = search_from + rel;
+        let after = start + 4;
+        if after < lower.len() && !lower.as_bytes()[after].is_ascii_whitespace() {
+            search_from = after;
+            continue;
+        }
+        if let Some(end_rel) = lower[after..].find('>') {
+            img_spans.push((after, after + end_rel));
+            search_from = after + end_rel + 1;
+        } else {
+            break;
+        }
+    }
+    for attr_name in ATTRS {
+        for &(s, e) in &img_spans {
+            let tag_lower = &lower[s..e];
+            let tag_orig = &xml[s..e];
+            if let Some(val) = extract_bounded_attr(tag_lower, tag_orig, attr_name) {
+                push_md5_candidate(out, &val);
+            }
+        }
+    }
+}
+
+fn extract_bounded_attr(tag_lower: &str, tag_orig: &str, attr_name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{attr_name}={quote}");
+        let mut offset = 0usize;
+        while let Some(rel) = tag_lower[offset..].find(&pat) {
+            let pos = offset + rel;
+            let boundary_ok = pos == 0 || tag_lower.as_bytes()[pos - 1].is_ascii_whitespace();
+            let val_start = pos + pat.len();
+            if boundary_ok {
+                if let Some(end_rel) = tag_orig[val_start..].find(quote) {
+                    return Some(tag_orig[val_start..val_start + end_rel].to_string());
+                }
+            }
+            offset = val_start;
+        }
+    }
+    None
+}
+
 /// 简单的子串扫描（避免拉 memchr/memmem 依赖；blob 通常 < 1KB）
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
@@ -559,6 +760,25 @@ pub fn resolve_with_hardlink_blocking(
     wxchat_base: &Path,
     hint_filename: Option<&str>,
 ) -> Result<ResolvedAttachment> {
+    resolve_with_fallback_blocking(
+        id,
+        Some(resource_db_path),
+        hardlink_db_path,
+        wxchat_base,
+        hint_filename,
+        &[],
+    )
+}
+
+/// 完整解析（允许在 `message_resource.db` 缺行/不可用时，使用从 `Msg_<chat_md5>` 提取的候选 MD5 列表兜底定位图片 `.dat`）。
+pub fn resolve_with_fallback_blocking(
+    id: &AttachmentId,
+    resource_db_path: Option<&Path>,
+    hardlink_db_path: Option<&Path>,
+    wxchat_base: &Path,
+    hint_filename: Option<&str>,
+    fallback_md5s: &[String],
+) -> Result<ResolvedAttachment> {
     let attach_root = attach_root_for(wxchat_base);
     let lo32_type: i64 = match id.kind {
         super::AttachmentKind::Image => 3,
@@ -567,74 +787,100 @@ pub fn resolve_with_hardlink_blocking(
         super::AttachmentKind::File => 49,
     };
 
-    let meta = lookup_md5_blocking(
-        resource_db_path,
-        &id.chat,
-        id.local_id,
-        id.create_time,
-        lo32_type,
-    )?;
+    let meta = match resource_db_path {
+        Some(path) => match lookup_md5_blocking(path, &id.chat, id.local_id, id.create_time, lo32_type) {
+            Ok(v) => v,
+            Err(err) => {
+                if id.kind == super::AttachmentKind::Image && !fallback_md5s.is_empty() {
+                    None
+                } else {
+                    return Err(err);
+                }
+            }
+        },
+        None => None,
+    };
 
-    let md5 = meta.as_ref().map(|m| m.md5.clone()).unwrap_or_default();
+    let mut md5 = meta.as_ref().map(|m| m.md5.clone()).unwrap_or_default();
     let filename = meta
         .as_ref()
         .and_then(|m| m.filename.clone())
         .or_else(|| hint_filename.map(|s| s.to_string()));
 
-    let hardlink_hit = hardlink_db_path
-        .and_then(|hl| lookup_hardlink_path(hl, wxchat_base, id.kind, &md5));
-
     let found_path = match id.kind {
         super::AttachmentKind::Image => {
-            if md5.is_empty() && hardlink_hit.is_none() {
+            let mut candidates = Vec::new();
+            push_md5_candidate(&mut candidates, &md5);
+            for cand in fallback_md5s {
+                push_md5_candidate(&mut candidates, cand);
+            }
+            if candidates.is_empty() {
                 return Err(anyhow!(
                     "message_resource.db 中找不到 chat={} local_id={} type=3 的图片资源行",
                     id.chat,
                     id.local_id
                 ));
             }
-            find_dat_file(&attach_root, &id.chat, &md5, id.create_time)
-                .or(hardlink_hit)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "找不到本地图片 .dat（md5={} chat={} create_time={}）— 微信可能尚未下载或已清理",
-                        md5,
-                        id.chat,
-                        id.create_time
-                    )
-                })?
+            let mut hit: Option<(String, PathBuf)> = None;
+            for cand in &candidates {
+                let path = find_dat_file(&attach_root, &id.chat, cand, id.create_time).or_else(|| {
+                    hardlink_db_path.and_then(|hl| lookup_hardlink_path(hl, wxchat_base, id.kind, cand))
+                });
+                if let Some(p) = path {
+                    hit = Some((cand.clone(), p));
+                    break;
+                }
+            }
+            let (matched_md5, path) = hit.ok_or_else(|| {
+                anyhow!(
+                    "找不到本地图片 .dat（md5={} chat={} create_time={}）— 微信可能尚未下载或已清理",
+                    candidates[0],
+                    id.chat,
+                    id.create_time
+                )
+            })?;
+            md5 = matched_md5;
+            path
         }
-        super::AttachmentKind::Video => find_video_file(
-            wxchat_base,
-            &id.chat,
-            &md5,
-            filename.as_deref(),
-            id.create_time,
-        )
-        .or(hardlink_hit)
-        .ok_or_else(|| {
-            anyhow!(
-                "找不到本地视频文件（md5={} filename={:?} chat={}）— 微信可能尚未下载该视频",
-                md5,
-                filename,
-                id.chat
+        super::AttachmentKind::Video => {
+            let hardlink_hit = hardlink_db_path
+                .and_then(|hl| lookup_hardlink_path(hl, wxchat_base, id.kind, &md5));
+            find_video_file(
+                wxchat_base,
+                &id.chat,
+                &md5,
+                filename.as_deref(),
+                id.create_time,
             )
-        })?,
-        super::AttachmentKind::File => find_doc_file(
-            wxchat_base,
-            &id.chat,
-            filename.as_deref(),
-            id.create_time,
-        )
-        .or(hardlink_hit)
-        .ok_or_else(|| {
-            anyhow!(
-                "找不到本地文档文件（filename={:?} md5={} chat={}）— 微信可能尚未下载该文件",
-                filename,
-                md5,
-                id.chat
+            .or(hardlink_hit)
+            .ok_or_else(|| {
+                anyhow!(
+                    "找不到本地视频文件（md5={} filename={:?} chat={}）— 微信可能尚未下载该视频",
+                    md5,
+                    filename,
+                    id.chat
+                )
+            })?
+        }
+        super::AttachmentKind::File => {
+            let hardlink_hit = hardlink_db_path
+                .and_then(|hl| lookup_hardlink_path(hl, wxchat_base, id.kind, &md5));
+            find_doc_file(
+                wxchat_base,
+                &id.chat,
+                filename.as_deref(),
+                id.create_time,
             )
-        })?,
+            .or(hardlink_hit)
+            .ok_or_else(|| {
+                anyhow!(
+                    "找不到本地文档文件（filename={:?} md5={} chat={}）— 微信可能尚未下载该文件",
+                    filename,
+                    md5,
+                    id.chat
+                )
+            })?
+        }
         super::AttachmentKind::Voice => {
             return Err(anyhow!(
                 "语音附件存储在 message/media_*.db 中，请走语音导出路径"
@@ -845,6 +1091,112 @@ mod tests {
             "abcdef0123456789abcdef0123456789",
         );
         assert_eq!(found, Some(target));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_image_md5_candidates_from_xml_ignores_aeskey_and_prefers_md5() {
+        let xml = "wxid_sender:\n<?xml version=\"1.0\"?>\
+            <msg><img aeskey=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \
+            cdnthumbaeskey=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" \
+            cdnthumbmd5=\"11111111111111111111111111111111\" \
+            md5=\"22222222222222222222222222222222\" /></msg>";
+        let cands = extract_image_md5_candidates(None, Some(xml));
+        assert_eq!(
+            cands,
+            vec![
+                "22222222222222222222222222222222".to_string(),
+                "11111111111111111111111111111111".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_image_md5_candidates_from_packed_dat_stem_and_protobuf() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"\x0a\x24");
+        blob.extend_from_slice(b"e75e2bad8b96460cfb7ff82bdfba3809.dat");
+        blob.extend_from_slice(b"\x12\x20");
+        blob.extend_from_slice(b"90ae08e20d96ba18ea894025ed3a28b3");
+        let cands = extract_image_md5_candidates(Some(&blob), None);
+        assert_eq!(
+            cands,
+            vec![
+                "e75e2bad8b96460cfb7ff82bdfba3809".to_string(),
+                "90ae08e20d96ba18ea894025ed3a28b3".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn lookup_hardlink_image_matches_file_name_stem_and_prefers_full() {
+        let root = tempdir_for_test();
+        let hl_db = root.join("hardlink.db");
+        let conn = Connection::open(&hl_db).unwrap();
+        let stem = "e75e2bad8b96460cfb7ff82bdfba3809";
+        conn.execute_batch(
+            "CREATE TABLE dir2id(username TEXT);
+             INSERT INTO dir2id(rowid, username) VALUES (1, '12639a0a97c23c5d28251a8b525e3b40');
+             INSERT INTO dir2id(rowid, username) VALUES (2, '2026-12');
+             CREATE TABLE image_hardlink_info_v4(md5 TEXT, dir1 INTEGER, dir2 INTEGER, file_name TEXT);
+             INSERT INTO image_hardlink_info_v4 VALUES ('737aaf7cd1d443f9e817700a36f7e1b4', 1, 2, 'e75e2bad8b96460cfb7ff82bdfba3809_t.dat');
+             INSERT INTO image_hardlink_info_v4 VALUES ('99999999999999999999999999999999', 1, 2, 'e75e2bad8b96460cfb7ff82bdfba3809.dat');",
+        )
+        .unwrap();
+        let img_dir = root.join("msg/attach/12639a0a97c23c5d28251a8b525e3b40/2026-12/Img");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let thumb = img_dir.join(format!("{stem}_t.dat"));
+        let full = img_dir.join(format!("{stem}.dat"));
+        std::fs::write(&thumb, b"thumb").unwrap();
+        std::fs::write(&full, b"full").unwrap();
+
+        let found = lookup_hardlink_path(&hl_db, &root, super::super::AttachmentKind::Image, stem);
+        assert_eq!(found, Some(full));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_with_fallback_finds_image_when_message_resource_row_missing() {
+        let root = tempdir_for_test();
+        let res_db = root.join("message_resource.db");
+        let conn = Connection::open(&res_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ChatName2Id (user_name TEXT);
+             CREATE TABLE MessageResourceInfo (chat_id INTEGER, message_local_id INTEGER, message_local_type INTEGER, message_create_time INTEGER, packed_info BLOB);",
+        )
+        .unwrap();
+        let chat = "57133627070@chatroom";
+        let ts = chrono::Local.with_ymd_and_hms(2026, 12, 31, 16, 27, 22).unwrap().timestamp();
+        let stem = "e75e2bad8b96460cfb7ff82bdfba3809";
+        let chat_hash = format!("{:x}", md5::compute(chat.as_bytes()));
+        let dat = root.join("msg/attach").join(chat_hash).join("2026-12/Img").join(format!("{stem}.dat"));
+        std::fs::create_dir_all(dat.parent().unwrap()).unwrap();
+        std::fs::write(&dat, b"dat-bytes").unwrap();
+
+        let id = AttachmentId {
+            v: 1,
+            chat: chat.to_string(),
+            local_id: 957,
+            create_time: ts,
+            kind: super::super::AttachmentKind::Image,
+            db: None,
+        };
+        assert!(resolve_with_hardlink_blocking(&id, &res_db, None, &root, None).is_err());
+
+        let resolved = resolve_with_fallback_blocking(
+            &id,
+            Some(&res_db),
+            None,
+            &root,
+            None,
+            &[
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                stem.to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(resolved.md5, stem);
+        assert_eq!(resolved.dat_path, dat);
         let _ = std::fs::remove_dir_all(&root);
     }
 
